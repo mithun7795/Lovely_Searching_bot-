@@ -13,7 +13,7 @@ TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
-BUTTON_TEXT = "CLICK THIS DOWNLOAD"
+JOIN_REQUEST_LINK = "https://t.me/+m7_5IB4WiE43ZDI1"
 
 if not TOKEN or not CHANNEL_ID or not ADMIN_ID:
     raise RuntimeError("Set BOT_TOKEN, CHANNEL_ID and ADMIN_ID")
@@ -102,13 +102,43 @@ NOTICE = (
 )
 
 
+def is_channel_member(user_id):
+    try:
+        member = bot.get_chat_member(CHANNEL_ID, user_id)
+        return member.status in ("member", "administrator", "creator")
+    except Exception:
+        return False
+
+
+def send_join_message(chat_id):
+    keyboard = InlineKeyboardMarkup()
+    keyboard.add(
+        InlineKeyboardButton(
+            "FIRST JOIN REQUEST 👇",
+            url=JOIN_REQUEST_LINK
+        )
+    )
+
+    bot.send_message(
+        chat_id,
+        "First Join Request & Wait for Approval.\n"
+        "ಚಾನೆಲ್‌ಗೆ Join Request ಕಳುಹಿಸಿ. ಅಡ್ಮಿನ್ ಅನುಮತಿ ನೀಡಿದ ನಂತರ Download ಮಾಡಿ.",
+        reply_markup=keyboard
+    )
+
+
 @app.route("/")
 def home():
     return "Movie Bot is running!"
 
 
-# SEND THE FILE CONNECTED TO THIS PARTICULAR POST
-def send_post_file(chat_id, post_id):
+# SEND FILE CONNECTED TO THIS POST
+def send_post_file(chat_id, post_id, user_id):
+
+    # Check channel membership first
+    if not is_channel_member(user_id):
+        send_join_message(chat_id)
+        return
 
     with db_lock:
         row = db.execute("""
@@ -166,12 +196,8 @@ def send_post_file(chat_id, post_id):
             sent = bot.send_video_note(chat_id, file_id)
             notice_msg = bot.send_message(chat_id, NOTICE)
 
-            delete_after_5_minutes(
-                chat_id, sent.message_id
-            )
-            delete_after_5_minutes(
-                chat_id, notice_msg.message_id
-            )
+            delete_after_5_minutes(chat_id, sent.message_id)
+            delete_after_5_minutes(chat_id, notice_msg.message_id)
             return
 
         else:
@@ -199,9 +225,7 @@ def send_links_list(chat_id, message_id=None):
 
         if message_id:
             try:
-                bot.edit_message_text(
-                    text, chat_id, message_id
-                )
+                bot.edit_message_text(text, chat_id, message_id)
                 return
             except Exception:
                 pass
@@ -213,7 +237,6 @@ def send_links_list(chat_id, message_id=None):
     lines = ["Your Channel Posts:"]
 
     for post_id, caption, link_id in rows:
-
         title = (caption or "").strip()
 
         if not title:
@@ -223,14 +246,12 @@ def send_links_list(chat_id, message_id=None):
 
         if link_id:
             lines.append(title)
-            button_text = f"Delete - {title[:35]}"
         else:
             lines.append(f"{title} (File not saved)")
-            button_text = f"Delete - {title[:35]}"
 
         keyboard.add(
             InlineKeyboardButton(
-                button_text,
+                f"Delete - {title[:35]}",
                 callback_data=f"delete_post_{post_id}"
             )
         )
@@ -268,7 +289,11 @@ def start(message):
         if payload.startswith("post_"):
             try:
                 post_id = int(payload.replace("post_", ""))
-                send_post_file(message.chat.id, post_id)
+                send_post_file(
+                    message.chat.id,
+                    post_id,
+                    message.from_user.id
+                )
             except Exception:
                 bot.send_message(message.chat.id, "Invalid post.")
             return
@@ -276,6 +301,10 @@ def start(message):
         if payload.startswith("movie_"):
             try:
                 movie_id = int(payload.replace("movie_", ""))
+
+                if not is_channel_member(message.from_user.id):
+                    send_join_message(message.chat.id)
+                    return
 
                 with db_lock:
                     row = db.execute(
@@ -290,9 +319,13 @@ def start(message):
                 file_id, file_type = row
 
                 if file_type == "video":
-                    sent = bot.send_video(message.chat.id, file_id)
+                    sent = bot.send_video(
+                        message.chat.id, file_id, caption=NOTICE
+                    )
                 else:
-                    sent = bot.send_document(message.chat.id, file_id)
+                    sent = bot.send_document(
+                        message.chat.id, file_id, caption=NOTICE
+                    )
 
                 delete_after_5_minutes(
                     message.chat.id, sent.message_id
@@ -305,44 +338,24 @@ def start(message):
                 )
             return
 
-    # ONLY ADMIN SEES POST LIST BUTTON
     if is_admin(message.from_user.id):
-
-        keyboard = InlineKeyboardMarkup()
-        keyboard.add(
-            InlineKeyboardButton(
-                "Post List",
-                callback_data="admin_post_list"
-            )
-        )
-
-        bot.send_message(
-            message.chat.id,
-            "Admin Panel",
-            reply_markup=keyboard
-        )
-
+        bot.send_message(message.chat.id, "Welcome Admin.")
     else:
         bot.send_message(message.chat.id, "Welcome")
 
 
-# POST LIST BUTTON CALLBACK
+# ADMIN POST LIST BUTTON CALLBACK
 @bot.callback_query_handler(
     func=lambda call: call.data == "admin_post_list"
 )
 def admin_post_list(call):
 
     if not is_admin(call.from_user.id):
-        bot.answer_callback_query(
-            call.id, "Admin only."
-        )
+        bot.answer_callback_query(call.id, "Admin only.")
         return
 
     bot.answer_callback_query(call.id)
-
-    send_links_list(
-        call.message.chat.id
-    )
+    send_links_list(call.message.chat.id)
 
 
 # CANCEL
@@ -357,7 +370,6 @@ def cancel(message):
 
 
 # RECEIVE PHOTO + CAPTION
-# Send photo first, then /channel
 @bot.message_handler(content_types=["photo"])
 def receive_photo(message):
 
@@ -372,8 +384,7 @@ def receive_photo(message):
     }
 
 
-# RECEIVE LINK FILE
-# Send file first, then /bot
+# RECEIVE FILE
 @bot.message_handler(
     content_types=[
         "document",
@@ -428,7 +439,7 @@ def receive_text(message):
     }
 
 
-# /CHANNEL - POST PHOTO WITH BUTTON
+# /CHANNEL - POST PHOTO WITH TWO BUTTONS
 @bot.message_handler(commands=["channel"])
 def channel_send(message):
 
@@ -464,11 +475,15 @@ def channel_send(message):
             f"https://t.me/{bot_info.username}?start=post_{post_id}"
         )
 
-        keyboard = InlineKeyboardMarkup()
+        keyboard = InlineKeyboardMarkup(row_width=2)
 
-        keyboard.add(
+        keyboard.row(
             InlineKeyboardButton(
-                BUTTON_TEXT,
+                "FIRST JOIN REQUEST 👇",
+                url=JOIN_REQUEST_LINK
+            ),
+            InlineKeyboardButton(
+                "START DOWNLOAD",
                 url=bot_link
             )
         )
@@ -591,8 +606,8 @@ def get_post_title(post_id):
     return "Untitled post"
 
 
-# OPTIONAL /LINKS COMMAND
-@bot.message_handler(commands=["links"])
+# ADMIN POST LIST COMMANDS
+@bot.message_handler(commands=["links", "aass"])
 def links_command(message):
 
     if not is_admin(message.from_user.id):
@@ -601,16 +616,15 @@ def links_command(message):
     send_links_list(message.chat.id)
 
 
-# DELETE SELECTED POST AND ITS CONNECTED FILE
+# DELETE ONLY SAVED FILE RECORD
+# CHANNEL POST IS NEVER DELETED
 @bot.callback_query_handler(
     func=lambda call: call.data.startswith("delete_post_")
 )
 def delete_post(call):
 
     if not is_admin(call.from_user.id):
-        bot.answer_callback_query(
-            call.id, "Admin only."
-        )
+        bot.answer_callback_query(call.id, "Admin only.")
         return
 
     try:
@@ -620,31 +634,18 @@ def delete_post(call):
 
         with db_lock:
             row = db.execute("""
-                SELECT link_id, channel_message_id
+                SELECT link_id
                 FROM channel_posts
                 WHERE id = ?
             """, (post_id,)).fetchone()
 
-        if not row:
-            bot.answer_callback_query(
-                call.id, "Post not found."
-            )
-            return
-
-        link_id, channel_message_id = row
-
-        # DELETE CHANNEL POST
-        if channel_message_id:
-            try:
-                bot.delete_message(
-                    CHANNEL_ID,
-                    channel_message_id
+            if not row:
+                bot.answer_callback_query(
+                    call.id, "Post not found."
                 )
-            except Exception:
-                pass
+                return
 
-        # DELETE ONLY CONNECTED FILE AND POST
-        with db_lock:
+            link_id = row[0]
 
             if link_id:
                 db.execute(
@@ -652,15 +653,18 @@ def delete_post(call):
                     (link_id,)
                 )
 
-            db.execute(
-                "DELETE FROM channel_posts WHERE id=?",
-                (post_id,)
-            )
+            # Keep the channel post.
+            # Only disconnect the saved file.
+            db.execute("""
+                UPDATE channel_posts
+                SET link_id = NULL
+                WHERE id = ?
+            """, (post_id,))
 
             db.commit()
 
         bot.answer_callback_query(
-            call.id, "Post deleted."
+            call.id, "Saved file deleted. Channel post kept."
         )
 
         send_links_list(
@@ -670,7 +674,7 @@ def delete_post(call):
 
     except Exception:
         bot.answer_callback_query(
-            call.id, "Could not delete post."
+            call.id, "Could not delete saved file."
         )
 
 
@@ -684,4 +688,7 @@ if __name__ == "__main__":
         daemon=True
     ).start()
 
-    bot.infinity_polling(skip_pending=True)
+    bot.infinity_polling(
+        skip_pending=True,
+        allowed_updates=["message", "callback_query"]
+    )
