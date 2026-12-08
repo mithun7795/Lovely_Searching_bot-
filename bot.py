@@ -284,9 +284,8 @@ def home():
 @bot.chat_join_request_handler()
 def receive_join_request(request):
     try:
-        if request.chat.id != CHANNEL_ID:
-            return
-
+        # Accept join requests from any channel where this bot is an admin
+        # with permission to invite users. CHANNEL_ID is used only for posting.
         user_id = request.from_user.id
         # Save the user's first request permanently so the JOIN REQUEST button
         # is never shown to this user again.
