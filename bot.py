@@ -73,9 +73,20 @@ with db_lock:
             user_id INTEGER PRIMARY KEY,
             item_type TEXT NOT NULL,
             item_id INTEGER NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            welcome_chat_id INTEGER,
+            welcome_message_id INTEGER
         )
     """)
+
+    # Upgrade an existing database created by an earlier version.
+    pending_columns = [
+        r[1] for r in db.execute("PRAGMA table_info(pending_downloads)").fetchall()
+    ]
+    if "welcome_chat_id" not in pending_columns:
+        db.execute("ALTER TABLE pending_downloads ADD COLUMN welcome_chat_id INTEGER")
+    if "welcome_message_id" not in pending_columns:
+        db.execute("ALTER TABLE pending_downloads ADD COLUMN welcome_message_id INTEGER")
 
     columns = [r[1] for r in db.execute("PRAGMA table_info(channel_posts)").fetchall()]
     if "link_id" not in columns:
@@ -122,9 +133,19 @@ def remember_pending_download(user_id, item_type, item_id):
     with db_lock:
         db.execute("""
             INSERT OR REPLACE INTO pending_downloads
-            (user_id, item_type, item_id, created_at)
-            VALUES (?, ?, ?, ?)
+            (user_id, item_type, item_id, created_at, welcome_chat_id, welcome_message_id)
+            VALUES (?, ?, ?, ?, NULL, NULL)
         """, (user_id, item_type, item_id, datetime.utcnow().isoformat()))
+        db.commit()
+
+
+def save_welcome_message(user_id, chat_id, message_id):
+    with db_lock:
+        db.execute("""
+            UPDATE pending_downloads
+            SET welcome_chat_id=?, welcome_message_id=?
+            WHERE user_id=?
+        """, (chat_id, message_id, user_id))
         db.commit()
 
 
@@ -267,12 +288,23 @@ def receive_join_request(request):
             return
 
         user_id = request.from_user.id
+        # Save the user's first request permanently so the JOIN REQUEST button
+        # is never shown to this user again.
         with db_lock:
             db.execute("""
-                INSERT OR REPLACE INTO join_requests (user_id, requested_at)
+                INSERT OR IGNORE INTO join_requests (user_id, requested_at)
                 VALUES (?, ?)
             """, (user_id, datetime.utcnow().isoformat()))
+            pending = db.execute("""
+                SELECT welcome_chat_id, welcome_message_id
+                FROM pending_downloads WHERE user_id=?
+            """, (user_id,)).fetchone()
             db.commit()
+
+        # Remove the welcome + FIRST JOIN REQUEST button immediately after
+        # Telegram confirms that this user's join request was received.
+        if pending and pending[0] and pending[1]:
+            delete_message(pending[0], pending[1])
 
         print("Join request received from:", user_id)
         deliver_pending_download(user_id, user_id)
@@ -354,7 +386,8 @@ def start(message):
                         bot.send_message(message.chat.id, "File or link is not saved yet.")
                 else:
                     remember_pending_download(message.from_user.id, "post", post_id)
-                    send_join_request_button(message.chat.id, message.from_user)
+                    welcome = send_join_request_button(message.chat.id, message.from_user)
+                    save_welcome_message(message.from_user.id, message.chat.id, welcome.message_id)
             except Exception as exc:
                 print("Post start error:", exc)
                 bot.send_message(message.chat.id, "Invalid post link.")
@@ -376,7 +409,8 @@ def start(message):
                     send_movie(message.chat.id, movie_id)
                 else:
                     remember_pending_download(message.from_user.id, "movie", movie_id)
-                    send_join_request_button(message.chat.id, message.from_user)
+                    welcome = send_join_request_button(message.chat.id, message.from_user)
+                    save_welcome_message(message.from_user.id, message.chat.id, welcome.message_id)
             except Exception as exc:
                 print("Movie start error:", exc)
                 bot.send_message(message.chat.id, "Invalid movie link.")
