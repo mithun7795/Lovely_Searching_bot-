@@ -2,6 +2,7 @@ import os
 import sqlite3
 import threading
 import html
+import time
 from datetime import datetime
 
 from flask import Flask
@@ -66,6 +67,33 @@ with db_lock:
         )
     """)
 
+    # Tracks users who have started the bot.
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS bot_users (
+            user_id INTEGER PRIMARY KEY,
+            first_name TEXT,
+            username TEXT,
+            started_at TEXT
+        )
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS banned_users (
+            user_id INTEGER PRIMARY KEY,
+            banned_at TEXT NOT NULL
+        )
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS download_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            item_type TEXT NOT NULL,
+            item_id INTEGER NOT NULL,
+            downloaded_at TEXT NOT NULL
+        )
+    """)
+
     # Stores which exact post/movie a user requested. This is essential:
     # when Telegram sends chat_join_request, the bot knows which file to deliver.
     db.execute("""
@@ -100,6 +128,22 @@ with db_lock:
 
 def is_admin(user_id):
     return user_id == ADMIN_ID
+
+
+def is_banned(user_id):
+    with db_lock:
+        return db.execute(
+            "SELECT 1 FROM banned_users WHERE user_id=?", (user_id,)
+        ).fetchone() is not None
+
+
+def record_download(user_id, item_type, item_id):
+    with db_lock:
+        db.execute(
+            "INSERT INTO download_stats (user_id, item_type, item_id, downloaded_at) VALUES (?, ?, ?, ?)",
+            (user_id, item_type, item_id, datetime.utcnow().isoformat())
+        )
+        db.commit()
 
 
 def delete_message(chat_id, message_id):
@@ -213,6 +257,7 @@ def send_saved_link(chat_id, link_id):
         return None
 
     delete_after_5_minutes(chat_id, sent.message_id)
+    record_download(chat_id, "post", link_id)
     return sent
 
 
@@ -231,6 +276,7 @@ def send_movie(chat_id, movie_id):
     else:
         sent = bot.send_document(chat_id, file_id)
     delete_after_5_minutes(chat_id, sent.message_id)
+    record_download(chat_id, "movie", movie_id)
     return sent
 
 
@@ -354,10 +400,193 @@ def send_links_list(chat_id, message_id=None):
             pass
     bot.send_message(chat_id, text_value, reply_markup=keyboard)
 
+# ================= BOT USER COUNT =================
+
+@bot.message_handler(commands=["users"])
+def users_command(message):
+    if not is_admin(message.from_user.id):
+        return
+
+    with db_lock:
+        total = db.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0]
+
+    bot.reply_to(message, f"Total Bot Users: {total}")
+
+
+@bot.message_handler(commands=["stats"])
+def stats_command(message):
+    if not is_admin(message.from_user.id):
+        return
+    with db_lock:
+        users = db.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0]
+        joins = db.execute("SELECT COUNT(*) FROM join_requests").fetchone()[0]
+        posts = db.execute("SELECT COUNT(*) FROM channel_posts").fetchone()[0]
+        saved = db.execute("SELECT COUNT(*) FROM saved_links").fetchone()[0]
+        downloads = db.execute("SELECT COUNT(*) FROM download_stats").fetchone()[0]
+        today = datetime.utcnow().date().isoformat()
+        today_downloads = db.execute(
+            "SELECT COUNT(*) FROM download_stats WHERE downloaded_at LIKE ?", (today + "%",)
+        ).fetchone()[0]
+        banned = db.execute("SELECT COUNT(*) FROM banned_users").fetchone()[0]
+    bot.reply_to(message,
+        "BOT STATISTICS\n"
+        f"Users: {users}\nJoin requests: {joins}\n"
+        f"Channel posts: {posts}\nSaved files/links: {saved}\n"
+        f"Successful sends: {downloads}\nToday's sends (UTC): {today_downloads}\n"
+        f"Blocked users: {banned}"
+    )
+
+
+@bot.message_handler(commands=["broadcast"])
+def broadcast_command(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        bot.reply_to(message, "Use: /broadcast Your message")
+        return
+    broadcast_text = parts[1].strip()
+    with db_lock:
+        user_ids = [r[0] for r in db.execute("SELECT user_id FROM bot_users").fetchall()]
+    sent_count = 0
+    failed_count = 0
+    for uid in user_ids:
+        if is_banned(uid):
+            continue
+        try:
+            bot.send_message(uid, broadcast_text, disable_web_page_preview=True)
+            sent_count += 1
+            time.sleep(0.05)  # stay below Telegram broadcast rate limits
+        except Exception as exc:
+            failed_count += 1
+            print("Broadcast failed for", uid, exc)
+    bot.reply_to(message, f"Broadcast finished. Sent: {sent_count}, Failed: {failed_count}")
+
+
+@bot.message_handler(commands=["ban"])
+def ban_command(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].strip().isdigit():
+        bot.reply_to(message, "Use: /ban USER_ID")
+        return
+    uid = int(parts[1].strip())
+    if uid == ADMIN_ID:
+        bot.reply_to(message, "Admin cannot be blocked.")
+        return
+    with db_lock:
+        db.execute("INSERT OR REPLACE INTO banned_users (user_id, banned_at) VALUES (?, ?)",
+                   (uid, datetime.utcnow().isoformat()))
+        db.commit()
+    bot.reply_to(message, f"User {uid} blocked.")
+
+
+@bot.message_handler(commands=["unban"])
+def unban_command(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].strip().isdigit():
+        bot.reply_to(message, "Use: /unban USER_ID")
+        return
+    uid = int(parts[1].strip())
+    with db_lock:
+        db.execute("DELETE FROM banned_users WHERE user_id=?", (uid,))
+        db.commit()
+    bot.reply_to(message, f"User {uid} unblocked.")
+
+
+@bot.message_handler(commands=["search"])
+def search_command(message):
+    if is_banned(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        bot.reply_to(message, "Use: /search movie name")
+        return
+    term = parts[1].strip().lower()
+    with db_lock:
+        rows = db.execute(
+            "SELECT id, caption, link_id FROM channel_posts ORDER BY id DESC"
+        ).fetchall()
+    matches = [(pid, cap or "Untitled post", link_id) for pid, cap, link_id in rows
+               if term in (cap or "").lower() and link_id]
+    if not matches:
+        bot.reply_to(message, "No matching saved posts found.")
+        return
+    me = bot.get_me()
+    keyboard = InlineKeyboardMarkup()
+    for pid, caption, _link_id in matches[:20]:
+        title = caption.replace("\n", " ")[:50]
+        keyboard.add(InlineKeyboardButton(title, url=f"https://t.me/{me.username}?start=post_{pid}"))
+    bot.send_message(message.chat.id, f"Search results: {len(matches)}", reply_markup=keyboard)
+
+
+@bot.message_handler(commands=["top"])
+def top_downloads_command(message):
+    if not is_admin(message.from_user.id):
+        return
+    with db_lock:
+        rows = db.execute("""
+            SELECT p.id, p.caption, COUNT(d.id) AS total
+            FROM channel_posts p
+            LEFT JOIN download_stats d
+              ON d.item_type='post' AND d.item_id=p.link_id
+            GROUP BY p.id
+            HAVING total > 0
+            ORDER BY total DESC, p.id DESC
+            LIMIT 10
+        """).fetchall()
+    if not rows:
+        bot.reply_to(message, "No downloads recorded yet.")
+        return
+    lines = ["TOP 10 DOWNLOADED POSTS"]
+    for index, (post_id, caption, total) in enumerate(rows, 1):
+        title = (caption or "Untitled post").replace("\n", " ")[:45]
+        lines.append(f"{index}. {title} — {total}")
+    bot.reply_to(message, "\n".join(lines))
+
+
+@bot.message_handler(commands=["help"])
+def help_command(message):
+    if is_admin(message.from_user.id):
+        help_text = (
+            "ADMIN COMMANDS\n/users - Total users\n/stats - Bot statistics\n"
+            "/broadcast MESSAGE - Message all users\n/ban USER_ID - Block user\n"
+            "/unban USER_ID - Unblock user\n/links - Saved post list\n"
+            "/search WORD - Search saved posts\n/top - Top 10 downloads\n"
+            "/channel - Publish photo\n"
+            "/bot - Save file/link to latest post\n/cancel - Cancel pending item"
+        )
+    else:
+        help_text = "Use /search movie name to find saved posts."
+    bot.reply_to(message, help_text)
+
+
 # ================= START =================
 
 @bot.message_handler(commands=["start"])
 def start(message):
+    # Save/update every user who starts the bot.
+    user = message.from_user
+    if is_banned(user.id):
+        bot.send_message(message.chat.id, "You are blocked from using this bot.")
+        return
+    with db_lock:
+        db.execute("""
+            INSERT INTO bot_users (user_id, first_name, username, started_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                first_name=excluded.first_name,
+                username=excluded.username
+        """, (
+            user.id,
+            user.first_name or "",
+            user.username or "",
+            datetime.utcnow().isoformat()
+        ))
+        db.commit()
     parts = message.text.split(maxsplit=1)
     if len(parts) > 1:
         payload = parts[1]
