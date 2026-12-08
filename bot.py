@@ -2,6 +2,9 @@
 import os
 import sqlite3
 import threading
+import json
+from urllib.parse import urlparse
+
 from flask import Flask
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -19,6 +22,7 @@ app = Flask(__name__)
 
 # DATABASE
 db = sqlite3.connect("movies.db", check_same_thread=False)
+
 db.execute("""
 CREATE TABLE IF NOT EXISTS movies (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -26,55 +30,112 @@ CREATE TABLE IF NOT EXISTS movies (
     file_type TEXT NOT NULL
 )
 """)
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS broadcast_posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo TEXT NOT NULL,
+    caption TEXT,
+    button_text TEXT NOT NULL,
+    links TEXT NOT NULL
+)
+""")
+
 db.commit()
 
-# Admin broadcast steps
 admin_steps = {}
+
 
 def is_admin(user_id):
     return user_id == ADMIN_ID
+
 
 @app.route("/")
 def home():
     return "Movie Bot is running!"
 
+
+# START COMMAND
 @bot.message_handler(commands=["start"])
 def start(message):
     parts = message.text.split(maxsplit=1)
 
-    if len(parts) > 1 and parts[1].startswith("movie_"):
-        try:
-            movie_id = int(parts[1].replace("movie_", ""))
-            row = db.execute(
-                "SELECT file_id, file_type FROM movies WHERE id=?",
-                (movie_id,)
-            ).fetchone()
+    if len(parts) > 1:
+        payload = parts[1]
 
-            if not row:
-                bot.reply_to(message, "Movie not found.")
-                return
+        # BROADCAST LINKS
+        if payload.startswith("links_"):
+            try:
+                post_id = int(payload.replace("links_", ""))
 
-            file_id, file_type = row
+                row = db.execute(
+                    "SELECT links FROM broadcast_posts WHERE id=?",
+                    (post_id,)
+                ).fetchone()
 
-            if file_type == "video":
-                sent = bot.send_video(message.chat.id, file_id)
-            else:
-                sent = bot.send_document(message.chat.id, file_id)
+                if not row:
+                    bot.reply_to(message, "Links not found.")
+                    return
 
-            # Delete the delivered file after 5 minutes
-            threading.Timer(
-                300,
-                lambda: delete_file(message.chat.id, sent.message_id)
-            ).start()
+                links = json.loads(row[0])
 
-        except Exception as e:
-            bot.reply_to(message, "Could not send the movie.")
-        return
+                keyboard = InlineKeyboardMarkup()
 
-    bot.reply_to(
-        message,
-        "Welcome"
-    )
+                for item in links:
+                    keyboard.add(
+                        InlineKeyboardButton(
+                            item["name"],
+                            url=item["url"]
+                        )
+                    )
+
+                bot.send_message(
+                    message.chat.id,
+                    "Here are your links 👇",
+                    reply_markup=keyboard
+                )
+
+            except Exception:
+                bot.reply_to(message, "Could not load links.")
+
+            return
+
+        # OLD MOVIE DOWNLOAD
+        if payload.startswith("movie_"):
+            try:
+                movie_id = int(payload.replace("movie_", ""))
+
+                row = db.execute(
+                    "SELECT file_id, file_type FROM movies WHERE id=?",
+                    (movie_id,)
+                ).fetchone()
+
+                if not row:
+                    bot.reply_to(message, "Movie not found.")
+                    return
+
+                file_id, file_type = row
+
+                if file_type == "video":
+                    sent = bot.send_video(message.chat.id, file_id)
+                else:
+                    sent = bot.send_document(message.chat.id, file_id)
+
+                threading.Timer(
+                    300,
+                    lambda: delete_file(
+                        message.chat.id,
+                        sent.message_id
+                    )
+                ).start()
+
+            except Exception:
+                bot.reply_to(message, "Could not send the movie.")
+
+            return
+
+    bot.reply_to(message, "Welcome")
+
 
 def delete_file(chat_id, message_id):
     try:
@@ -82,17 +143,36 @@ def delete_file(chat_id, message_id):
     except Exception:
         pass
 
+
+# CANCEL
+@bot.message_handler(commands=["cancel"])
+def cancel(message):
+    if not is_admin(message.from_user.id):
+        return
+
+    admin_steps.pop(message.from_user.id, None)
+    bot.reply_to(message, "Broadcast cancelled.")
+
+
+# BROADCAST COMMAND
 @bot.message_handler(commands=["broadcast"])
 def broadcast(message):
     if not is_admin(message.from_user.id):
         return
 
-    admin_steps[message.from_user.id] = "poster"
+    admin_steps[message.from_user.id] = {
+        "step": "poster"
+    }
+
     bot.reply_to(
         message,
-        "Send the movie poster with Title and Year in its caption."
+        "Send your poster with caption.\n\n"
+        "Example: Movie Name | Year\n\n"
+        "Use /cancel to cancel."
     )
 
+
+# RECEIVE POSTER
 @bot.message_handler(
     content_types=["photo"],
     func=lambda m: m.from_user.id in admin_steps
@@ -101,72 +181,164 @@ def receive_poster(message):
     if not is_admin(message.from_user.id):
         return
 
-    if admin_steps.get(message.from_user.id) != "poster":
+    state = admin_steps.get(message.from_user.id)
+
+    if not isinstance(state, dict):
         return
 
-    admin_steps[message.from_user.id] = {
-        "step": "file",
-        "photo": message.photo[-1].file_id,
-        "caption": message.caption or "New Movie"
-    }
+    if state.get("step") != "poster":
+        bot.reply_to(message, "Please follow the current step.")
+        return
 
-    bot.reply_to(message, "Poster saved. Now send the movie file.")
+    state["photo"] = message.photo[-1].file_id
+    state["caption"] = message.caption or ""
+    state["step"] = "button"
 
+    bot.reply_to(
+        message,
+        "Poster saved!\n\n"
+        "Now send the Channel Button name.\n\n"
+        "Example: GET LINKS 🎬"
+    )
+
+
+# RECEIVE BUTTON NAME AND LINKS
 @bot.message_handler(
-    content_types=["video", "document"],
+    content_types=["text"],
     func=lambda m: m.from_user.id in admin_steps
 )
-def receive_movie(message):
+def receive_text(message):
     if not is_admin(message.from_user.id):
         return
 
     state = admin_steps.get(message.from_user.id)
 
-    if not isinstance(state, dict) or state.get("step") != "file":
+    if not isinstance(state, dict):
         return
 
-    if message.video:
-        file_id = message.video.file_id
-        file_type = "video"
-    else:
-        file_id = message.document.file_id
-        file_type = "document"
+    if state["step"] == "button":
+        button_text = message.text.strip()
 
-    cursor = db.execute(
-        "INSERT INTO movies (file_id, file_type) VALUES (?, ?)",
-        (file_id, file_type)
-    )
-    movie_id = cursor.lastrowid
-    db.commit()
+        if not button_text:
+            bot.reply_to(message, "Enter a button name.")
+            return
 
-    bot_info = bot.get_me()
-    movie_link = f"https://t.me/{bot_info.username}?start=movie_{movie_id}"
+        state["button_text"] = button_text
+        state["step"] = "links"
 
-    keyboard = InlineKeyboardMarkup()
-    keyboard.add(
-        InlineKeyboardButton("DOWNLOAD", url=movie_link)
-    )
-
-    try:
-        bot.send_photo(
-            CHANNEL_ID,
-            state["photo"],
-            caption=state["caption"],
-            reply_markup=keyboard
-        )
-
-        admin_steps.pop(message.from_user.id, None)
-        bot.reply_to(message, "Movie posted to channel successfully!")
-
-    except Exception:
-        db.execute("DELETE FROM movies WHERE id=?", (movie_id,))
-        db.commit()
         bot.reply_to(
             message,
-            "Could not post to channel. Check bot admin permission and CHANNEL_ID."
+            "Now send your links.\n\n"
+            "One link per line, in this format:\n\n"
+            "Google | https://google.com\n"
+            "Telegram | https://t.me/telegram\n\n"
+            "These links will appear inside your Bot."
+        )
+        return
+
+    if state["step"] == "links":
+        links = []
+
+        for line in message.text.strip().splitlines():
+            if "|" not in line:
+                bot.reply_to(
+                    message,
+                    "Wrong format!\n\n"
+                    "Use:\n"
+                    "Button Name | https://example.com"
+                )
+                return
+
+            name, url = line.split("|", 1)
+
+            name = name.strip()
+            url = url.strip()
+
+            parsed = urlparse(url)
+
+            if not name or parsed.scheme not in ("http", "https") or not parsed.netloc:
+                bot.reply_to(
+                    message,
+                    "Invalid link format. Please send the links again."
+                )
+                return
+
+            links.append({
+                "name": name,
+                "url": url
+            })
+
+        if not links:
+            bot.reply_to(message, "Please send at least one link.")
+            return
+
+        # SAVE BROADCAST
+        cursor = db.execute(
+            """
+            INSERT INTO broadcast_posts
+            (photo, caption, button_text, links)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                state["photo"],
+                state["caption"],
+                state["button_text"],
+                json.dumps(links)
+            )
         )
 
+        post_id = cursor.lastrowid
+        db.commit()
+
+        try:
+            bot_info = bot.get_me()
+
+            bot_link = (
+                f"https://t.me/{bot_info.username}"
+                f"?start=links_{post_id}"
+            )
+
+            keyboard = InlineKeyboardMarkup()
+
+            keyboard.add(
+                InlineKeyboardButton(
+                    state["button_text"],
+                    url=bot_link
+                )
+            )
+
+            bot.send_photo(
+                CHANNEL_ID,
+                state["photo"],
+                caption=state["caption"],
+                reply_markup=keyboard
+            )
+
+            admin_steps.pop(message.from_user.id, None)
+
+            bot.reply_to(
+                message,
+                "✅ Broadcast posted successfully!\n\n"
+                "Channel post contains your button.\n"
+                "Clicking it opens your Bot and displays your links."
+            )
+
+        except Exception as e:
+            db.execute(
+                "DELETE FROM broadcast_posts WHERE id=?",
+                (post_id,)
+            )
+            db.commit()
+
+            bot.reply_to(
+                message,
+                "Could not post to channel.\n"
+                "Check bot admin permission and CHANNEL_ID."
+            )
+
+
 if __name__ == "__main__":
+
     threading.Thread(
         target=lambda: app.run(
             host="0.0.0.0",
