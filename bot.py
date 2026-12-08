@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import threading
+from datetime import datetime
 
 from flask import Flask
 import telebot
@@ -23,34 +24,55 @@ app = Flask(__name__)
 # DATABASE
 db = sqlite3.connect("movies.db", check_same_thread=False)
 db_lock = threading.Lock()
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS movies (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id TEXT NOT NULL,
-    file_type TEXT NOT NULL
-)
-""")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS bot_settings (
-    setting TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-)
-""")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS channel_posts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    photo TEXT NOT NULL,
-    caption TEXT,
-    bot_text TEXT NOT NULL
-)
-""")
-
-db.commit()
-
 admin_steps = {}
+
+with db_lock:
+    db.execute("""
+    CREATE TABLE IF NOT EXISTS movies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_id TEXT NOT NULL,
+        file_type TEXT NOT NULL
+    )
+    """)
+
+    db.execute("""
+    CREATE TABLE IF NOT EXISTS saved_links (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_type TEXT NOT NULL,
+        file_id TEXT,
+        text_content TEXT,
+        caption TEXT,
+        file_name TEXT,
+        created_at TEXT
+    )
+    """)
+
+    db.execute("""
+    CREATE TABLE IF NOT EXISTS channel_posts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        photo TEXT NOT NULL,
+        caption TEXT,
+        link_id INTEGER,
+        channel_message_id INTEGER
+    )
+    """)
+
+    columns = [
+        row[1] for row in
+        db.execute("PRAGMA table_info(channel_posts)").fetchall()
+    ]
+
+    if "link_id" not in columns:
+        db.execute(
+            "ALTER TABLE channel_posts ADD COLUMN link_id INTEGER"
+        )
+
+    if "channel_message_id" not in columns:
+        db.execute(
+            "ALTER TABLE channel_posts ADD COLUMN channel_message_id INTEGER"
+        )
+
+    db.commit()
 
 
 def is_admin(user_id):
@@ -74,59 +96,183 @@ def delete_after_5_minutes(chat_id, message_id):
     timer.start()
 
 
+NOTICE = (
+    "This message will be deleted after 5 minutes. Please forward it.\n"
+    "ಈ ಮೆಸೇಜ್ 5 ನಿಮಿಷಗಳ ನಂತರ ಡಿಲೀಟ್ ಆಗುತ್ತದೆ. ಫಾರ್ವರ್ಡ್ ಮಾಡಿಕೊಳ್ಳಿ."
+)
+
+
 @app.route("/")
 def home():
     return "Movie Bot is running!"
 
 
-# START COMMAND
+# SEND THE FILE CONNECTED TO THIS PARTICULAR POST
+def send_post_file(chat_id, post_id):
+
+    with db_lock:
+        row = db.execute("""
+            SELECT s.file_type, s.file_id, s.text_content
+            FROM channel_posts p
+            JOIN saved_links s ON p.link_id = s.id
+            WHERE p.id = ?
+        """, (post_id,)).fetchone()
+
+    if not row:
+        bot.send_message(chat_id, "File not found for this post.")
+        return
+
+    file_type, file_id, text_content = row
+
+    try:
+        if file_type == "text":
+            sent = bot.send_message(
+                chat_id,
+                (text_content or "") + "\n\n" + NOTICE,
+                disable_web_page_preview=True
+            )
+
+        elif file_type == "document":
+            sent = bot.send_document(
+                chat_id, file_id, caption=NOTICE
+            )
+
+        elif file_type == "video":
+            sent = bot.send_video(
+                chat_id, file_id, caption=NOTICE
+            )
+
+        elif file_type == "audio":
+            sent = bot.send_audio(
+                chat_id, file_id, caption=NOTICE
+            )
+
+        elif file_type == "animation":
+            sent = bot.send_animation(
+                chat_id, file_id, caption=NOTICE
+            )
+
+        elif file_type == "voice":
+            sent = bot.send_voice(
+                chat_id, file_id, caption=NOTICE
+            )
+
+        elif file_type == "photo":
+            sent = bot.send_photo(
+                chat_id, file_id, caption=NOTICE
+            )
+
+        elif file_type == "video_note":
+            sent = bot.send_video_note(chat_id, file_id)
+            notice_msg = bot.send_message(chat_id, NOTICE)
+
+            delete_after_5_minutes(
+                chat_id, sent.message_id
+            )
+            delete_after_5_minutes(
+                chat_id, notice_msg.message_id
+            )
+            return
+
+        else:
+            bot.send_message(chat_id, "Unsupported file type.")
+            return
+
+        delete_after_5_minutes(chat_id, sent.message_id)
+
+    except Exception:
+        bot.send_message(chat_id, "Could not send the saved file.")
+
+
+# ADMIN POST LIST
+def send_links_list(chat_id, message_id=None):
+
+    with db_lock:
+        rows = db.execute("""
+            SELECT p.id, p.caption, p.link_id
+            FROM channel_posts p
+            ORDER BY p.id DESC
+        """).fetchall()
+
+    if not rows:
+        text = "No channel posts."
+
+        if message_id:
+            try:
+                bot.edit_message_text(
+                    text, chat_id, message_id
+                )
+                return
+            except Exception:
+                pass
+
+        bot.send_message(chat_id, text)
+        return
+
+    keyboard = InlineKeyboardMarkup()
+    lines = ["Your Channel Posts:"]
+
+    for post_id, caption, link_id in rows:
+
+        title = (caption or "").strip()
+
+        if not title:
+            title = "No caption"
+
+        title = title.replace("\n", " ")[:55]
+
+        if link_id:
+            lines.append(title)
+            button_text = f"Delete - {title[:35]}"
+        else:
+            lines.append(f"{title} (File not saved)")
+            button_text = f"Delete - {title[:35]}"
+
+        keyboard.add(
+            InlineKeyboardButton(
+                button_text,
+                callback_data=f"delete_post_{post_id}"
+            )
+        )
+
+    text = "\n".join(lines)
+
+    if message_id:
+        try:
+            bot.edit_message_text(
+                text,
+                chat_id,
+                message_id,
+                reply_markup=keyboard
+            )
+            return
+        except Exception:
+            pass
+
+    bot.send_message(
+        chat_id,
+        text,
+        reply_markup=keyboard
+    )
+
+
+# START
 @bot.message_handler(commands=["start"])
 def start(message):
+
     parts = message.text.split(maxsplit=1)
 
     if len(parts) > 1:
         payload = parts[1]
 
-        # CHANNEL POST DOWNLOAD
         if payload.startswith("post_"):
             try:
                 post_id = int(payload.replace("post_", ""))
-
-                with db_lock:
-                    row = db.execute(
-                        "SELECT bot_text FROM channel_posts WHERE id=?",
-                        (post_id,)
-                    ).fetchone()
-
-                if not row:
-                    bot.send_message(message.chat.id, "Link not found.")
-                    return
-
-                text = (
-                    row[0]
-                    + "\n\n"
-                    + "This message will be deleted after 5 minutes. Please forward it."
-                    + "\n"
-                    + "ಈ ಮೆಸೇಜ್ 5 ನಿಮಿಷಗಳ ನಂತರ ಡಿಲೀಟ್ ಆಗುತ್ತದೆ. ಫಾರ್ವರ್ಡ್ ಮಾಡಿಕೊಳ್ಳಿ."
-                )
-
-                sent = bot.send_message(
-                    message.chat.id,
-                    text,
-                    disable_web_page_preview=True
-                )
-
-                delete_after_5_minutes(
-                    message.chat.id,
-                    sent.message_id
-                )
-
+                send_post_file(message.chat.id, post_id)
             except Exception:
-                bot.send_message(message.chat.id, "Could not load link.")
-
+                bot.send_message(message.chat.id, "Invalid post.")
             return
 
-        # OLD MOVIE DOWNLOAD
         if payload.startswith("movie_"):
             try:
                 movie_id = int(payload.replace("movie_", ""))
@@ -149,21 +295,60 @@ def start(message):
                     sent = bot.send_document(message.chat.id, file_id)
 
                 delete_after_5_minutes(
-                    message.chat.id,
-                    sent.message_id
+                    message.chat.id, sent.message_id
                 )
 
             except Exception:
-                bot.send_message(message.chat.id, "Could not send the movie.")
-
+                bot.send_message(
+                    message.chat.id,
+                    "Could not send the movie."
+                )
             return
 
-    bot.reply_to(message, "Welcome")
+    # ONLY ADMIN SEES POST LIST BUTTON
+    if is_admin(message.from_user.id):
+
+        keyboard = InlineKeyboardMarkup()
+        keyboard.add(
+            InlineKeyboardButton(
+                "Post List",
+                callback_data="admin_post_list"
+            )
+        )
+
+        bot.send_message(
+            message.chat.id,
+            "Admin Panel",
+            reply_markup=keyboard
+        )
+
+    else:
+        bot.send_message(message.chat.id, "Welcome")
+
+
+# POST LIST BUTTON CALLBACK
+@bot.callback_query_handler(
+    func=lambda call: call.data == "admin_post_list"
+)
+def admin_post_list(call):
+
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(
+            call.id, "Admin only."
+        )
+        return
+
+    bot.answer_callback_query(call.id)
+
+    send_links_list(
+        call.message.chat.id
+    )
 
 
 # CANCEL
 @bot.message_handler(commands=["cancel"])
 def cancel(message):
+
     if not is_admin(message.from_user.id):
         return
 
@@ -171,103 +356,116 @@ def cancel(message):
     bot.reply_to(message, "Cancelled.")
 
 
-# BOT SEND - SAVE LINK
-@bot.message_handler(commands=["bot"])
-def bot_send(message):
+# RECEIVE PHOTO + CAPTION
+# Send photo first, then /channel
+@bot.message_handler(content_types=["photo"])
+def receive_photo(message):
+
     if not is_admin(message.from_user.id):
         return
 
-    admin_steps[message.from_user.id] = {
-        "step": "save_link"
+    admin_steps.setdefault(message.from_user.id, {})
+
+    admin_steps[message.from_user.id]["pending_photo"] = {
+        "file_id": message.photo[-1].file_id,
+        "caption": message.caption or ""
     }
 
-    bot.reply_to(
-        message,
-        "Send the link or text to show in the bot.\n\n"
-        "Use /cancel to cancel."
-    )
 
+# RECEIVE LINK FILE
+# Send file first, then /bot
+@bot.message_handler(
+    content_types=[
+        "document",
+        "video",
+        "audio",
+        "animation",
+        "voice",
+        "video_note"
+    ]
+)
+def receive_file(message):
 
-# CHANNEL SEND - POST PHOTO
-@bot.message_handler(commands=["channel"])
-def channel_send(message):
     if not is_admin(message.from_user.id):
         return
 
-    with db_lock:
-        row = db.execute(
-            "SELECT value FROM bot_settings WHERE setting='bot_text'"
-        ).fetchone()
+    file_type = message.content_type
+    media = getattr(message, file_type, None)
+    file_id = getattr(media, "file_id", None)
 
-    if not row:
+    if not file_id:
+        return
+
+    admin_steps.setdefault(message.from_user.id, {})
+
+    admin_steps[message.from_user.id]["pending_link"] = {
+        "file_type": file_type,
+        "file_id": file_id,
+        "text_content": None,
+        "caption": message.caption or "",
+        "file_name": getattr(media, "file_name", None)
+    }
+
+
+# RECEIVE TEXT LINK
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda m: (
+        m.from_user.id == ADMIN_ID
+        and not m.text.startswith("/")
+    )
+)
+def receive_text(message):
+
+    admin_steps.setdefault(message.from_user.id, {})
+
+    admin_steps[message.from_user.id]["pending_link"] = {
+        "file_type": "text",
+        "file_id": None,
+        "text_content": message.text.strip(),
+        "caption": "",
+        "file_name": None
+    }
+
+
+# /CHANNEL - POST PHOTO WITH BUTTON
+@bot.message_handler(commands=["channel"])
+def channel_send(message):
+
+    if not is_admin(message.from_user.id):
+        return
+
+    state = admin_steps.get(message.from_user.id, {})
+    photo_data = state.get("pending_photo")
+
+    if not photo_data:
         bot.reply_to(
             message,
-            "First use /bot and save your link."
+            "First send photo with caption, then /channel."
         )
         return
 
-    admin_steps[message.from_user.id] = {
-        "step": "poster"
-    }
-
-    bot.reply_to(
-        message,
-        "Send your photo with caption.\n\n"
-        "It will be posted to the channel.\n\n"
-        "Use /cancel to cancel."
-    )
-
-
-# RECEIVE PHOTO
-@bot.message_handler(
-    content_types=["photo"],
-    func=lambda m: m.from_user.id in admin_steps
-)
-def receive_photo(message):
-    if not is_admin(message.from_user.id):
-        return
-
-    state = admin_steps.get(message.from_user.id)
-
-    if not isinstance(state, dict):
-        return
-
-    if state.get("step") != "poster":
-        return
-
-    photo = message.photo[-1].file_id
-    caption = message.caption or ""
-
     try:
         with db_lock:
-            row = db.execute(
-                "SELECT value FROM bot_settings WHERE setting='bot_text'"
-            ).fetchone()
-
-            if not row:
-                bot.reply_to(message, "First save a link using /bot.")
-                admin_steps.pop(message.from_user.id, None)
-                return
-
-            bot_text = row[0]
-
-            cursor = db.execute(
-                """
-                INSERT INTO channel_posts (photo, caption, bot_text)
-                VALUES (?, ?, ?)
-                """,
-                (photo, caption, bot_text)
-            )
+            cursor = db.execute("""
+                INSERT INTO channel_posts (photo, caption)
+                VALUES (?, ?)
+            """, (
+                photo_data["file_id"],
+                photo_data["caption"]
+            ))
 
             post_id = cursor.lastrowid
             db.commit()
 
         bot_info = bot.get_me()
+
         bot_link = (
             f"https://t.me/{bot_info.username}?start=post_{post_id}"
         )
 
         keyboard = InlineKeyboardMarkup()
+
         keyboard.add(
             InlineKeyboardButton(
                 BUTTON_TEXT,
@@ -275,73 +473,209 @@ def receive_photo(message):
             )
         )
 
-        bot.send_photo(
+        sent = bot.send_photo(
             CHANNEL_ID,
-            photo,
-            caption=caption,
+            photo_data["file_id"],
+            caption=photo_data["caption"],
             reply_markup=keyboard
         )
 
-        admin_steps.pop(message.from_user.id, None)
+        with db_lock:
+            db.execute("""
+                UPDATE channel_posts
+                SET channel_message_id = ?
+                WHERE id = ?
+            """, (sent.message_id, post_id))
+
+            db.commit()
+
+        state.pop("pending_photo", None)
 
         bot.reply_to(
             message,
-            "Channel post sent successfully!"
+            "Channel post sent. Now send its link file and /bot."
         )
 
     except Exception:
         bot.reply_to(
             message,
-            "Could not post to channel. Check bot admin permission and CHANNEL_ID."
+            "Could not post. Check bot admin permission and CHANNEL_ID."
         )
 
 
-# RECEIVE LINK OR TEXT
-@bot.message_handler(
-    content_types=["text"],
-    func=lambda m: m.from_user.id in admin_steps
-)
-def receive_text(message):
+# /BOT - SAVE FILE AND CONNECT TO POST
+@bot.message_handler(commands=["bot"])
+def bot_save(message):
+
     if not is_admin(message.from_user.id):
         return
 
-    state = admin_steps.get(message.from_user.id)
+    state = admin_steps.get(message.from_user.id, {})
+    item = state.get("pending_link")
 
-    if not isinstance(state, dict):
-        return
-
-    if state.get("step") != "save_link":
-        return
-
-    bot_text = message.text.strip()
-
-    if not bot_text:
-        bot.reply_to(message, "Please send a valid link or text.")
+    if not item:
+        bot.reply_to(
+            message,
+            "First send the link file or link text, then /bot."
+        )
         return
 
     try:
         with db_lock:
-            db.execute(
-                """
-                INSERT OR REPLACE INTO bot_settings (setting, value)
-                VALUES ('bot_text', ?)
-                """,
-                (bot_text,)
-            )
+
+            post = db.execute("""
+                SELECT id
+                FROM channel_posts
+                WHERE link_id IS NULL
+                ORDER BY id DESC
+                LIMIT 1
+            """).fetchone()
+
+            if not post:
+                bot.reply_to(
+                    message,
+                    "First send photo and /channel."
+                )
+                return
+
+            cursor = db.execute("""
+                INSERT INTO saved_links
+                (file_type, file_id, text_content, caption, file_name, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                item["file_type"],
+                item["file_id"],
+                item["text_content"],
+                item["caption"],
+                item["file_name"],
+                datetime.utcnow().isoformat()
+            ))
+
+            link_id = cursor.lastrowid
+
+            db.execute("""
+                UPDATE channel_posts
+                SET link_id = ?
+                WHERE id = ?
+            """, (link_id, post[0]))
+
             db.commit()
 
-        admin_steps.pop(message.from_user.id, None)
+        state.pop("pending_link", None)
+
+        title = get_post_title(post[0])
 
         bot.reply_to(
             message,
-            "Link saved successfully!"
+            f"File saved successfully: {title}"
         )
 
     except Exception:
-        bot.reply_to(message, "Could not save the link.")
+        bot.reply_to(
+            message,
+            "Could not save or connect the file."
+        )
+
+
+def get_post_title(post_id):
+
+    with db_lock:
+        row = db.execute(
+            "SELECT caption FROM channel_posts WHERE id=?",
+            (post_id,)
+        ).fetchone()
+
+    if row and row[0]:
+        return row[0]
+
+    return "Untitled post"
+
+
+# OPTIONAL /LINKS COMMAND
+@bot.message_handler(commands=["links"])
+def links_command(message):
+
+    if not is_admin(message.from_user.id):
+        return
+
+    send_links_list(message.chat.id)
+
+
+# DELETE SELECTED POST AND ITS CONNECTED FILE
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("delete_post_")
+)
+def delete_post(call):
+
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(
+            call.id, "Admin only."
+        )
+        return
+
+    try:
+        post_id = int(
+            call.data.replace("delete_post_", "")
+        )
+
+        with db_lock:
+            row = db.execute("""
+                SELECT link_id, channel_message_id
+                FROM channel_posts
+                WHERE id = ?
+            """, (post_id,)).fetchone()
+
+        if not row:
+            bot.answer_callback_query(
+                call.id, "Post not found."
+            )
+            return
+
+        link_id, channel_message_id = row
+
+        # DELETE CHANNEL POST
+        if channel_message_id:
+            try:
+                bot.delete_message(
+                    CHANNEL_ID,
+                    channel_message_id
+                )
+            except Exception:
+                pass
+
+        # DELETE ONLY CONNECTED FILE AND POST
+        with db_lock:
+
+            if link_id:
+                db.execute(
+                    "DELETE FROM saved_links WHERE id=?",
+                    (link_id,)
+                )
+
+            db.execute(
+                "DELETE FROM channel_posts WHERE id=?",
+                (post_id,)
+            )
+
+            db.commit()
+
+        bot.answer_callback_query(
+            call.id, "Post deleted."
+        )
+
+        send_links_list(
+            call.message.chat.id,
+            call.message.message_id
+        )
+
+    except Exception:
+        bot.answer_callback_query(
+            call.id, "Could not delete post."
+        )
 
 
 if __name__ == "__main__":
+
     threading.Thread(
         target=lambda: app.run(
             host="0.0.0.0",
