@@ -73,7 +73,7 @@ def start(message):
 
     bot.reply_to(
         message,
-        "Welcome! Use the movie DOWNLOAD button from our channel."
+        "Welcome"
     )
 
 def delete_file(chat_id, message_id):
